@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone, timedelta
 import pandas as pd
 import threading
+import queue
 
 import bokeh
 import bokeh.models as bokeh_models
@@ -19,13 +20,13 @@ from bokeh.driving import linear
 
 
 import sys, os
-sys.path.append(os.path.join('.', 'st_visions'))
+sys.path.append(os.path.join('.', 'st_visions_v2'))
 
 from st_visualizer import st_visualizer
 import express as viz_express
 import geom_helper as viz_helper 
 
-from vessel_positions_json import load_from_cache, data_thread, get_utc_timestamp, APP_ROOT
+from vessel_positions_json import data_queue,load_from_cache, data_thread, get_utc_timestamp, APP_ROOT
 
 
 def main():
@@ -57,6 +58,17 @@ def main():
     def update_page_time():
         utc_time = get_utc_timestamp()
         st_viz.figure.title.text = title.format(datetime.strftime(utc_time, datetime_strfmt))
+
+    def process_queue():
+        with mmsi_index_lock:
+            while not data_queue.empty():
+                try:
+                    record = data_queue.get_nowait()
+                    st_viz.source.stream(record, rollover=1000)
+                    record_index[record['mmsi'][0]] = len(st_viz.source.data['mmsi']) - 1
+                except queue.Empty:
+                    break
+
 
     def purge_expired():
         with mmsi_index_lock:
@@ -101,11 +113,12 @@ def main():
     mmsi_index_lock  = threading.Lock()
     thread_stop_event = threading.Event()
 
-    load_from_cache(source=st_viz.source, record_index=mmsi_index, index_lock=mmsi_index_lock, code_mappings=ais_type_code_mappings,sp_cols=sp_columns_xy, mercator_suffix=mercator_column_suffix)
+    load_from_cache(source_queue=data_queue, code_mappings=ais_type_code_mappings,sp_cols=sp_columns_xy, mercator_suffix=mercator_column_suffix)
+    process_queue() 
 
     # Create Canvas
     basic_tools = "tap,pan,wheel_zoom,save,reset" 
-    st_viz.create_canvas(using_dataframes=False, suffix=mercator_column_suffix, x_range=x_range, y_range=y_range, title=title.format(pd.to_datetime(utc_time).strftime(datetime_strfmt)), sizing_mode=sizing_mode, plot_width=plot_width, plot_height=plot_height, height_policy='max', tools=basic_tools, output_backend='webgl')
+    st_viz.create_canvas(using_dataframes=False, suffix=mercator_column_suffix, x_range=x_range, y_range=y_range, title=title.format(pd.to_datetime(utc_time).strftime(datetime_strfmt)), sizing_mode=sizing_mode, width=plot_width, height=plot_height, height_policy='max', tools=basic_tools, output_backend='webgl')
 
     # Add Tooltips & Map Layer
     st_viz.add_hover_tooltips(tooltips=tooltips, formatters={'@ts': 'datetime'}, mode="mouse", muted_policy='ignore')
@@ -137,8 +150,8 @@ def main():
 
 
     # Add (Different) Glyphs for Moving and Statinonary Vessels
-    ves_moving = bokeh_models.CDSView(source=st_viz.source, filters=[bokeh_models.GroupFilter(column_name='moving', group='Y')])
-    ves_stat = bokeh_models.CDSView(source=st_viz.source, filters=[bokeh_models.GroupFilter(column_name='moving', group='N')])
+    ves_moving = bokeh_models.CDSView(filter=bokeh_models.GroupFilter(column_name='moving', group='Y'))
+    ves_stat = bokeh_models.CDSView(filter=bokeh_models.GroupFilter(column_name='moving', group='N'))
 
     ## Green Arrow for Moving Vessels
     _ = st_viz.add_glyph(glyph_type='triangle', size=13, angle='TRCMP', angle_units='deg', color='forestgreen', alpha=1, nonselection_alpha=0, fill_alpha=0.5, muted_alpha=0, legend_label='Moving', view=ves_moving)
@@ -161,8 +174,8 @@ def main():
 
     # Customize Plot Toolbar
     st_viz.figure.match_aspect = True
-    st_viz.figure.add_tools(bokeh_models.LassoSelectTool(select_every_mousemove=False))
-    st_viz.figure.add_tools(bokeh_models.BoxSelectTool(select_every_mousemove=False))
+    st_viz.figure.add_tools(bokeh_models.LassoSelectTool(continuous=False))
+    st_viz.figure.add_tools(bokeh_models.BoxSelectTool(continuous=False))
     st_viz.figure.add_tools(bokeh_models.BoxZoomTool(match_aspect=True))
 
     # Set Active Toolkits
@@ -181,7 +194,7 @@ def main():
 
 
     # Render Canvas and Instantiate Recurrent Function
-    st_viz.show_figures([[app_logo], [st_viz.figure, data_table]], notebook=False, toolbar_options=dict(logo=None), sizing_mode=sizing_mode, doc=doc, toolbar_location='right')
+    st_viz.show_figures([[st_viz.figure, data_table]], notebook=False, toolbar_options=dict(logo=None), sizing_mode=sizing_mode, doc=doc, toolbar_location='right')
     doc.add_periodic_callback(update_page_time, 1000) #period in ms
     doc.add_periodic_callback(purge_expired, 10000)
     doc.on_session_destroyed(on_session_kill)

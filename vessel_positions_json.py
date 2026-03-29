@@ -3,6 +3,7 @@ import sys, os
 import configparser
 import time
 import json
+import queue
 
 from redis import Redis, ConnectionError
 from confluent_kafka import Consumer, KafkaException, KafkaError
@@ -22,12 +23,13 @@ CONFIG = configparser.ConfigParser()
 CONFIG.read('server.ini')
 settings = CONFIG['datastories.org']
 
+data_queue = queue.Queue(maxsize=5000)
 coord_transformer = Transformer.from_crs(crs_from="EPSG:4326", crs_to="EPSG:3857", always_xy = True)
 
 def get_utc_timestamp():
     return datetime.now(timezone.utc)
 
-def load_from_cache(source: ColumnDataSource, record_index: dict, index_lock: Lock, code_mappings: dict, sp_cols: dict = {'x': 'lon', 'y': 'lat'}, mercator_suffix: str = '_merc'):
+def load_from_cache(source_queue: queue.Queue, code_mappings: dict, sp_cols: dict = {'x': 'lon', 'y': 'lat'}, mercator_suffix: str = '_merc'):
     
     redis_client = Redis(host=settings['redis_host'], port=settings['redis_port'], db=settings['redis_db'], decode_responses=True)
     try:
@@ -44,22 +46,22 @@ def load_from_cache(source: ColumnDataSource, record_index: dict, index_lock: Lo
         data = redis_client.hgetall(mmsi)
         if 'timestamp' in data:
             lon_merc, lat_merc = coord_transformer.transform(data['longitude'], data['latitude'])
-            with index_lock:
-                source.stream({
-                    'mmsi' : [mmsi],
-                    'ts': [int(data.get('timestamp'))],
-                    f'{sp_cols["x"]}': [data.get('longitude')],
-                    f'{sp_cols["y"]}': [data.get('latitude')],
-                    'moving': [data.get('moving')],
-                    'heading': [data.get('heading', "0")],
-                    'vessel_name': [data.get('vessel_name', data.get('shipname', ''))],
-                    'vessel_type': [data.get('vessel_type', code_mappings.get(data.get('shiptype', ''), '').split(',')[0])], 
-                    'TRCMP': [-float(data.get('heading', 0))],
-                    'DSCMP': [270 - float(data.get('heading', 0))],
-                    f'{sp_cols["x"]}{mercator_suffix}': [lon_merc],
-                    f'{sp_cols["y"]}{mercator_suffix}': [lat_merc]
-                    })
-                record_index[mmsi] = len(source.data['mmsi']) - 1
+            source_queue.put({
+                'mmsi' : [mmsi],
+                'ts': [int(data.get('timestamp'))],
+                f'{sp_cols["x"]}': [data.get('longitude')],
+                f'{sp_cols["y"]}': [data.get('latitude')],
+                'moving': [data.get('moving')],
+                'heading': [data.get('heading', "0")],
+                'vessel_name': [data.get('vessel_name', data.get('shipname', ''))],
+                'vessel_type': [data.get('vessel_type', code_mappings.get(data.get('shiptype', ''), '').split(',')[0])], 
+                'TRCMP': [-float(data.get('heading', 0))],
+                'DSCMP': [270 - float(data.get('heading', 0))],
+                f'{sp_cols["x"]}{mercator_suffix}': [lon_merc],
+                f'{sp_cols["y"]}{mercator_suffix}': [lat_merc]
+                })
+                
+            #record_index[mmsi] = len(source.data['mmsi']) - 1
 
     redis_client.connection_pool.disconnect()
 
@@ -160,7 +162,10 @@ def data_thread(thread_stop: Event, source: ColumnDataSource, record_index: dict
 
             record = json.loads(msg.value().decode('utf-8'))
             on_record_arrival(record=record['payload'], source=source, record_index=record_index, index_lock=index_lock, code_mappings=code_mappings, doc=doc)
+    except AttributeError: 
+        print('Caught the error')
     finally:
+        print('The thread exited correctly')
         consumer.close()
 
 
